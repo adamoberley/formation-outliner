@@ -1,0 +1,67 @@
+#!/bin/zsh
+# outline — YouTube video/playlist -> local Whisper transcript -> AI outline
+# Usage: outline <youtube-url> [output-dir]
+#   Works on single videos and playlists (incl. unlisted).
+#   Env: WHISPER_MODEL (default mlx-community/whisper-large-v3-turbo)
+#        OUTLINE_MODEL (default: gemma3:12b if pulled, else gemma3:4b)
+set -euo pipefail
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+URL="${1:?Usage: outline <youtube-url> [output-dir]}"
+OUTDIR="${2:-$HOME/FormationOutlines}"
+MODEL="${WHISPER_MODEL:-mlx-community/whisper-large-v3-turbo}"
+
+# Make sure the local LLM server is up, and pick the installed Gemma
+if ! curl -s --max-time 2 http://localhost:11434/api/tags >/dev/null; then
+  echo "==> Starting Ollama..."
+  (ollama serve >/dev/null 2>&1 &)
+  for i in {1..30}; do curl -s --max-time 2 http://localhost:11434/api/tags >/dev/null && break; sleep 1; done
+fi
+if [[ -z "${OUTLINE_MODEL:-}" ]]; then
+  if ollama list 2>/dev/null | grep -q '^gemma3:12b'; then OUTLINE_MODEL=gemma3:12b
+  else OUTLINE_MODEL=gemma3:4b; fi
+fi
+mkdir -p "$OUTDIR/audio"
+
+echo "==> Downloading audio (yt-dlp)..."
+yt-dlp -x --audio-format m4a --audio-quality 0 \
+  -o "$OUTDIR/audio/%(title)s.%(ext)s" \
+  --restrict-filenames --no-overwrites --ignore-errors \
+  "$URL"
+
+for f in "$OUTDIR"/audio/*.m4a; do
+  base="${f:t:r}"
+  txt="$OUTDIR/$base.txt"
+  md="$OUTDIR/$base.outline.md"
+
+  if [[ ! -s "$txt" ]]; then
+    echo "==> Transcribing: $base"
+    # txt = plain transcript for the AI; srt = timestamped version to keep
+    mlx_whisper "$f" --model "$MODEL" \
+      --output-dir "$OUTDIR" --output-format txt --verbose False
+    mlx_whisper "$f" --model "$MODEL" \
+      --output-dir "$OUTDIR" --output-format srt --verbose False 2>/dev/null || true
+  else
+    echo "==> Transcript exists, skipping: $base"
+  fi
+
+  if [[ ! -s "$md" ]]; then
+    echo "==> Generating outline: $base ($OUTLINE_MODEL)"
+    prompt="You are given the transcript of a formation (religious education) session titled \"$base\". Produce a clean, hierarchical Markdown outline of the session: main topics as headings, key points and sub-points as nested bullets, and include any scripture references, definitions, or action items called out. Be faithful to the content; do not invent material. Output only the outline.
+
+TRANSCRIPT:
+$(cat "$txt")"
+    # API call (not `ollama run`) so we can set num_ctx: the default 4k
+    # context would silently truncate transcripts longer than ~15 min
+    jq -n --arg model "$OUTLINE_MODEL" --arg prompt "$prompt" \
+      '{model:$model, prompt:$prompt, stream:false, options:{num_ctx:32768, temperature:0.3}}' \
+      | curl -s http://localhost:11434/api/generate -d @- \
+      | jq -r '.response // ("OUTLINE FAILED: " + (.error // "unknown error"))' > "$md"
+    echo "    -> $md"
+  else
+    echo "==> Outline exists, skipping: $base"
+  fi
+done
+
+echo ""
+echo "Done. Outlines in: $OUTDIR"
